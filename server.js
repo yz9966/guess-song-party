@@ -5,11 +5,20 @@ const crypto = require("crypto");
 const path = require("path");
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
+const io = new Server(server, { cors: { origin: "*" }, maxHttpBufferSize: 25 * 1024 * 1024 });
 app.use(express.static(path.join(__dirname, "public")));
 app.get("/health", (_, res) => res.json({ ok: true, app: "猜歌派对" }));
 
 const rooms = new Map();
+const uploadedAudio = new Map();
+app.get("/audio/:id", (req, res) => {
+ const audio = uploadedAudio.get(req.params.id);
+ if (!audio) return res.status(404).send("Audio not found");
+ res.setHeader("Content-Type", "audio/mpeg");
+ res.setHeader("Content-Length", audio.length);
+ res.setHeader("Cache-Control", "public, max-age=3600");
+ res.send(audio);
+});
 const players = new Map();
 const MAX_PLAYERS = 10;
 const clipMs = 10000;
@@ -62,6 +71,25 @@ io.on("connection", socket=>{
   if(r.players.size>=MAX_PLAYERS) return cb?.({ok:false,error:"房间已满，最多10人"});
   r.players.set(p.id,p); socket.join(c); socket.data.room=c;
   cb?.({ok:true,room:publicRoom(r)}); emitRoom(r);
+ });
+ socket.on("song:upload",(data,cb)=>{
+  const r=rooms.get(socket.data.room); const p=players.get(socket.data.playerId);
+  if(!r || r.hostId!==p?.id) return cb?.({ok:false,error:"只有房主可以上传歌曲"});
+  const title=String(data?.title||"").trim().slice(0,80);
+  const name=String(data?.fileName||"song.mp3");
+  const file=data?.file;
+  if(!title) return cb?.({ok:false,error:"请先填写歌曲名称"});
+  if(!name.toLowerCase().endsWith(".mp3")) return cb?.({ok:false,error:"目前只支持 MP3 文件"});
+  if(!file) return cb?.({ok:false,error:"没有收到文件"});
+  const buffer=Buffer.from(file);
+  if(buffer.length>20*1024*1024) return cb?.({ok:false,error:"MP3 文件不能超过20MB"});
+  if(buffer.length<4 || !(buffer.subarray(0,3).toString()==="ID3" || (buffer[0]===0xFF && (buffer[1]&0xE0)===0xE0))) return cb?.({ok:false,error:"文件格式不像有效的 MP3"});
+  const id=crypto.randomUUID();
+  uploadedAudio.set(id,buffer);
+  const url="/audio/"+id;
+  r.songs.push({title,url,artist:""});
+  cb?.({ok:true,count:r.songs.length});
+  io.to(r.code).emit("notice","房主上传了一首 MP3 歌曲");
  });
  socket.on("song:add",(data,cb)=>{
   const r=rooms.get(socket.data.room); const p=players.get(socket.data.playerId);
