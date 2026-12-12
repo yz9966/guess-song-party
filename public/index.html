@@ -4,7 +4,7 @@
 </style></head><body><main class="wrap"><div class="brand">ICE BLUE · REALTIME PARTY</div><div class="hero">猜歌派对</div><div class="sub">叫上朋友，听 10 秒猜歌名。每个房间最多 10 人。</div>
 <section id="login" class="panel"><h2>进入派对</h2><div class="row"><input id="nick" maxlength="16" placeholder="输入你的昵称"><button id="enter">进入游戏</button></div></section>
 <section id="lobby" class="panel hidden"><h2>创建或加入房间</h2><div class="row"><button id="create">创建房间</button><input id="code" maxlength="6" placeholder="输入6位房间码"><button id="join" class="secondary">加入房间</button></div><p class="tiny">每个房间最多10名玩家。房主负责添加歌曲音频链接。</p></section>
-<section id="game" class="panel hidden"><div class="muted">房间号码</div><div id="roomcode" class="roomcode"></div><h2>房间成员 <span id="count" class="muted"></span></h2><div id="players" class="players"></div><div id="status" class="status">等待房主开始游戏</div><div id="roundinfo" class="muted"></div><audio id="audio" controls></audio><div class="row" style="margin-top:12px"><input id="guess" placeholder="听完后输入歌名" disabled><button id="send" disabled>提交答案</button></div><div id="result" class="big"></div><div id="host" class="hidden"><hr style="border-color:#405174;margin:22px 0"><h3>房主控制台</h3><label>歌曲名称</label><input id="songtitle" placeholder="例如：晴天"><label>音频直链（MP3等可直接播放的网址）</label><input id="songurl" placeholder="https://.../song.mp3"><div class="row" style="margin-top:10px"><button id="addsong" class="secondary">添加歌曲</button><button id="start">开始下一题</button></div><p class="tiny">请使用你有权使用、且浏览器可直接播放的音频链接；网易云分享页通常不是音频直链。</p></div></section>
+<section id="game" class="panel hidden"><div class="muted">房间号码</div><div id="roomcode" class="roomcode"></div><h2>房间成员 <span id="count" class="muted"></span></h2><div id="players" class="players"></div><div id="status" class="status">等待房主开始游戏</div><div id="roundinfo" class="muted"></div><audio id="audio" controls></audio><div class="row" style="margin-top:12px"><input id="guess" placeholder="听完后输入歌名" disabled><button id="send" disabled>提交答案</button></div><div id="result" class="big"></div><div id="host" class="hidden"><hr style="border-color:#405174;margin:22px 0"><h3>房主控制台</h3><label>歌曲名称</label><input id="songtitle" placeholder="例如：晴天"><label>上传 MP3 文件（仅房主可见，最大20MB）</label><input id="mp3file" type="file" accept=".mp3,audio/mpeg" style="width:100%;padding:12px;background:#0d1629;border:1px solid #53658b;border-radius:12px;color:white"><div class="row" style="margin-top:10px"><button id="uploadmp3" class="secondary">上传并添加 MP3</button></div><label>或使用音频直链</label><input id="songurl" placeholder="https://.../song.mp3"><div class="row" style="margin-top:10px"><button id="addsong" class="secondary">添加歌曲网址</button><button id="start">开始下一题</button></div><p class="tiny">上传功能只有房主能操作。上传的 MP3 暂存在服务器内存中，服务器重启或重新部署后需要重新上传。请只上传你有权使用的音频。</p></div></section>
 <section class="panel"><h3>玩法说明</h3><div class="list">① 歌曲片段播放10秒，播放期间不能答题。<br>② 音频片段结束后，开启6秒答题时间。<br>③ 第一个答对的人获得10分并公布歌名。<br>④ 无人答对则显示「本题无人答对」。</div></section><div id="toast" class="tiny"></div></main>
 <script src="/socket.io/socket.io.js"></script><script>
 const socket=io();let me=null,room=null,isHost=false,answerOpen=false,clipStop=null,answerTick=null;
@@ -15,6 +15,22 @@ $("join").onclick=()=>socket.emit("room:join",{code:$("code").value},r=>{if(!r.o
 function enterRoom(r){hide("lobby");show("game");$("roomcode").textContent=r.code;isHost=r.hostId===me.id;if(isHost)show("host");render(r)}
 function render(r){room=r;$("count").textContent=r.players.length+"/10";$("players").innerHTML=r.players.map(p=>'<span class="player">'+esc(p.nick)+' · '+p.score+'分'+(p.id===r.hostId?' 👑':'')+'</span>').join("");if(r.status==="waiting")$("status").textContent="等待房主开始游戏";if(r.status==="result")$("status").textContent="本题结束";$("start").disabled=!isHost||r.status==="playing"||r.status==="answer"}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+$("uploadmp3").onclick=async()=>{
+ const title=$("songtitle").value.trim(), file=$("mp3file").files[0];
+ if(!title)return toast("请先填写歌曲名称");
+ if(!file)return toast("请先选择 MP3 文件");
+ if(file.size>20*1024*1024)return toast("MP3 文件不能超过20MB");
+ $("uploadmp3").disabled=true;toast("正在上传 MP3…");
+ try{
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  socket.emit("song:upload",{title,fileName:file.name,file:bytes},r=>{
+   $("uploadmp3").disabled=false;
+   if(!r.ok)return toast(r.error);
+   toast("MP3 上传成功！目前共 "+r.count+" 首");
+   $("songtitle").value="";$("mp3file").value="";
+  });
+ }catch(e){$("uploadmp3").disabled=false;toast("上传失败，请重试");}
+};
 $("addsong").onclick=()=>socket.emit("song:add",{title:$("songtitle").value,url:$("songurl").value},r=>{toast(r.ok?"歌曲已添加，目前共"+r.count+"首":r.error);if(r.ok){$("songtitle").value="";$("songurl").value=""}});
 $("start").onclick=()=>socket.emit("round:start",r=>{if(!r.ok)toast(r.error)});
 $("send").onclick=()=>socket.emit("answer:submit",{guess:$("guess").value},r=>{if(!r.ok)toast(r.error);else if(!r.correct)toast("答案不正确，再试试！")});
