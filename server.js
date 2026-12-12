@@ -6,11 +6,13 @@ const path = require("path");
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" }, maxHttpBufferSize: 25 * 1024 * 1024 });
+app.use(express.json({limit:"25mb"}));
 app.use(express.static(path.join(__dirname, "public")));
 app.get("/health", (_, res) => res.json({ ok: true, app: "猜歌派对" }));
 
 const rooms = new Map();
 const uploadedAudio = new Map();
+const globalSongs = [];
 app.get("/audio/:id", (req, res) => {
  const audio = uploadedAudio.get(req.params.id);
  if (!audio) return res.status(404).send("Audio not found");
@@ -19,6 +21,21 @@ app.get("/audio/:id", (req, res) => {
  res.setHeader("Cache-Control", "public, max-age=3600");
  res.send(audio);
 });
+
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
+const ADMIN_SIGNING_KEY = process.env.ADMIN_SESSION_SECRET || ADMIN_PASSWORD;
+function safeEqual(a,b){const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&crypto.timingSafeEqual(x,y);}
+function signAdmin(v){return crypto.createHmac("sha256",ADMIN_SIGNING_KEY).update(v).digest("hex");}
+function isAdmin(req){const c=(req.headers.cookie||"").split(";").map(v=>v.trim()).find(v=>v.startsWith("l9_admin="));if(!c)return false;const [p,s]=c.slice(9).split(".");if(!p||!s||!safeEqual(s,signAdmin(p)))return false;try{return JSON.parse(Buffer.from(p,"base64url").toString()).exp>Date.now();}catch{return false;}}
+function needAdmin(req,res,next){if(!ADMIN_PASSWORD||!isAdmin(req))return res.status(401).json({ok:false,error:"请先登录开发者后台"});next();}
+app.get("/admin",(_,res)=>res.sendFile(path.join(__dirname,"public","admin.html")));
+app.post("/api/admin/login",(req,res)=>{if(!ADMIN_PASSWORD)return res.status(503).json({ok:false,error:"请先在 Render 环境变量设置 ADMIN_PASSWORD"});if(!safeEqual(req.body?.password||"",ADMIN_PASSWORD))return res.status(401).json({ok:false,error:"密码不正确"});const p=Buffer.from(JSON.stringify({exp:Date.now()+43200000})).toString("base64url");res.setHeader("Set-Cookie","l9_admin="+p+"."+signAdmin(p)+"; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200");res.json({ok:true});});
+app.post("/api/admin/logout",needAdmin,(req,res)=>{res.setHeader("Set-Cookie","l9_admin=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0");res.json({ok:true});});
+app.get("/api/admin/songs",needAdmin,(_,res)=>res.json({ok:true,songs:globalSongs.map(({id,title,artist,url})=>({id,title,artist,url}))}));
+app.post("/api/admin/songs",needAdmin,(req,res)=>{const title=String(req.body?.title||"").trim().slice(0,100),artist=String(req.body?.artist||"").trim().slice(0,100),url=String(req.body?.url||"").trim();if(!title||!/^https?:\\/\\//i.test(url))return res.status(400).json({ok:false,error:"请填写歌名和有效音频直链"});globalSongs.push({id:crypto.randomUUID(),title,artist,url});res.json({ok:true,count:globalSongs.length});});
+app.post("/api/admin/upload",needAdmin,(req,res)=>{const title=String(req.body?.title||"").trim().slice(0,100),artist=String(req.body?.artist||"").trim().slice(0,100),name=String(req.body?.fileName||"song.mp3");if(!title||!name.toLowerCase().endsWith(".mp3")||typeof req.body?.data!=="string")return res.status(400).json({ok:false,error:"请填写歌名并选择 MP3"});const b=Buffer.from(req.body.data,"base64");if(!b.length||b.length>20*1024*1024)return res.status(400).json({ok:false,error:"文件为空或超过20MB"});if(!(b.subarray(0,3).toString()==="ID3"||(b[0]===255&&(b[1]&224)===224)))return res.status(400).json({ok:false,error:"文件格式不像有效 MP3"});const id=crypto.randomUUID();uploadedAudio.set(id,b);globalSongs.push({id:crypto.randomUUID(),title,artist,url:"/audio/"+id,audioId:id});res.json({ok:true,count:globalSongs.length});});
+app.delete("/api/admin/songs/:id",needAdmin,(req,res)=>{const i=globalSongs.findIndex(x=>x.id===req.params.id);if(i<0)return res.status(404).json({ok:false,error:"歌曲不存在"});const [x]=globalSongs.splice(i,1);if(x.audioId)uploadedAudio.delete(x.audioId);res.json({ok:true});});
+
 const players = new Map();
 const MAX_PLAYERS = 10;
 const clipMs = 10000;
@@ -60,7 +77,7 @@ io.on("connection", socket=>{
  socket.on("room:create",(data,cb)=>{
   const p=players.get(socket.data.playerId); if(!p) return cb?.({ok:false,error:"请先输入昵称"});
   let c=code(); while(rooms.has(c)) c=code();
-  const r={code:c,hostId:p.id,players:new Map(),songs:[],status:"waiting",round:0,currentSong:null,winner:null,timer:null};
+  const r={code:c,hostId:p.id,players:new Map(),songs:globalSongs,status:"waiting",round:0,currentSong:null,winner:null,timer:null};
   r.players.set(p.id,p); rooms.set(c,r); socket.join(c); socket.data.room=c;
   cb?.({ok:true,room:publicRoom(r)}); emitRoom(r);
  });
@@ -71,33 +88,6 @@ io.on("connection", socket=>{
   if(r.players.size>=MAX_PLAYERS) return cb?.({ok:false,error:"房间已满，最多10人"});
   r.players.set(p.id,p); socket.join(c); socket.data.room=c;
   cb?.({ok:true,room:publicRoom(r)}); emitRoom(r);
- });
- socket.on("song:upload",(data,cb)=>{
-  const r=rooms.get(socket.data.room); const p=players.get(socket.data.playerId);
-  if(!r || r.hostId!==p?.id) return cb?.({ok:false,error:"只有房主可以上传歌曲"});
-  const title=String(data?.title||"").trim().slice(0,80);
-  const name=String(data?.fileName||"song.mp3");
-  const file=data?.file;
-  if(!title) return cb?.({ok:false,error:"请先填写歌曲名称"});
-  if(!name.toLowerCase().endsWith(".mp3")) return cb?.({ok:false,error:"目前只支持 MP3 文件"});
-  if(!file) return cb?.({ok:false,error:"没有收到文件"});
-  const buffer=Buffer.from(file);
-  if(buffer.length>20*1024*1024) return cb?.({ok:false,error:"MP3 文件不能超过20MB"});
-  if(buffer.length<4 || !(buffer.subarray(0,3).toString()==="ID3" || (buffer[0]===0xFF && (buffer[1]&0xE0)===0xE0))) return cb?.({ok:false,error:"文件格式不像有效的 MP3"});
-  const id=crypto.randomUUID();
-  uploadedAudio.set(id,buffer);
-  const url="/audio/"+id;
-  r.songs.push({title,url,artist:""});
-  cb?.({ok:true,count:r.songs.length});
-  io.to(r.code).emit("notice","房主上传了一首 MP3 歌曲");
- });
- socket.on("song:add",(data,cb)=>{
-  const r=rooms.get(socket.data.room); const p=players.get(socket.data.playerId);
-  if(!r || r.hostId!==p?.id) return cb?.({ok:false,error:"只有房主可以添加歌曲"});
-  const title=String(data?.title||"").trim().slice(0,80), url=String(data?.url||"").trim();
-  if(!title || !/^https?:\/\//i.test(url)) return cb?.({ok:false,error:"请填写歌名和可直接播放的音频网址"});
-  r.songs.push({title,url,artist:String(data?.artist||"").slice(0,80)});
-  cb?.({ok:true,count:r.songs.length}); io.to(r.code).emit("notice","房主添加了一首歌曲"); 
  });
  socket.on("round:start",cb=>{
   const r=rooms.get(socket.data.room); if(!r || r.hostId!==socket.data.playerId) return cb?.({ok:false,error:"只有房主可以开始"});
