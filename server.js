@@ -42,12 +42,13 @@ const clipMs = 10000;
 const answerMs = 6000;
 function code(){ return Math.floor(100000 + Math.random()*900000).toString(); }
 function publicRoom(r){
- return { code:r.code, hostId:r.hostId, status:r.status, round:r.round, players:[...r.players.values()].map(p=>({id:p.id,nick:p.nick,score:p.score})) };
+ return { code:r.code, hostId:r.hostId, status:r.status, round:r.round, players:[...r.players.values()].map(p=>({id:p.id,nick:p.nick,score:p.score,ready:!!p.ready})),countdown:r.countdown||0 };
 }
 function emitRoom(r){ io.to(r.code).emit("room:update", publicRoom(r)); }
 function endRound(r){
  if(!r || r.status!=="answer") return;
  clearTimeout(r.timer);
+ for(const p of r.players.values()) p.ready=false;
  r.status="result";
  io.to(r.code).emit("round:result",{title:r.currentSong.title,artist:r.currentSong.artist,winner:r.winner ? r.players.get(r.winner)?.nick : null, answer:r.winner ? "答对了！" : "本题无人答对"});
  emitRoom(r);
@@ -77,7 +78,7 @@ io.on("connection", socket=>{
  socket.on("room:create",(data,cb)=>{
   const p=players.get(socket.data.playerId); if(!p) return cb?.({ok:false,error:"请先输入昵称"});
   let c=code(); while(rooms.has(c)) c=code();
-  const r={code:c,hostId:p.id,players:new Map(),songs:globalSongs,status:"waiting",round:0,currentSong:null,winner:null,timer:null};
+  const r={code:c,hostId:p.id,players:new Map(),songs:globalSongs,status:"waiting",round:0,currentSong:null,winner:null,timer:null,countdownTimer:null,countdown:0};
   r.players.set(p.id,p); rooms.set(c,r); socket.join(c); socket.data.room=c;
   cb?.({ok:true,room:publicRoom(r)}); emitRoom(r);
  });
@@ -86,13 +87,30 @@ io.on("connection", socket=>{
   if(!p) return cb?.({ok:false,error:"请先输入昵称"});
   if(!r) return cb?.({ok:false,error:"找不到这个房间"});
   if(r.players.size>=MAX_PLAYERS) return cb?.({ok:false,error:"房间已满，最多10人"});
-  r.players.set(p.id,p); socket.join(c); socket.data.room=c;
+  r.players.set(p.id,{...p,ready:false}); socket.join(c); socket.data.room=c;
   cb?.({ok:true,room:publicRoom(r)}); emitRoom(r);
  });
- socket.on("round:start",cb=>{
-  const r=rooms.get(socket.data.room); if(!r || r.hostId!==socket.data.playerId) return cb?.({ok:false,error:"只有房主可以开始"});
-  if(r.status==="playing"||r.status==="answer") return cb?.({ok:false,error:"本题尚未结束"});
-  nextRound(r); cb?.({ok:true});
+ socket.on("player:ready",(data,cb)=>{
+  const r=rooms.get(socket.data.room),p=r?.players.get(socket.data.playerId);
+  if(!r||!p) return cb?.({ok:false,error:"请先加入房间"});
+  if(r.status==="playing"||r.status==="answer") return cb?.({ok:false,error:"本题进行中，暂时不能更改准备状态"});
+  p.ready=!!data?.ready;
+  const allReady=r.players.size>0&&[...r.players.values()].every(x=>x.ready);
+  if(!allReady&&r.countdownTimer){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");}
+  if(allReady&&!r.countdownTimer){
+    r.countdown=3;
+    io.to(r.code).emit("room:countdown",{seconds:3});
+    r.countdownTimer=setInterval(()=>{
+      if(!rooms.has(r.code)) return clearInterval(r.countdownTimer);
+      const ready=[...r.players.values()].length>0&&[...r.players.values()].every(x=>x.ready);
+      if(!ready){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");emitRoom(r);return;}
+      r.countdown--;
+      if(r.countdown>0) io.to(r.code).emit("room:countdown",{seconds:r.countdown});
+      else {clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;nextRound(r);}
+      emitRoom(r);
+    },1000);
+  }
+  cb?.({ok:true});emitRoom(r);
  });
  socket.on("answer:submit",(data,cb)=>{
   const r=rooms.get(socket.data.room); const p=r?.players.get(socket.data.playerId);
@@ -106,7 +124,7 @@ io.on("connection", socket=>{
  });
  socket.on("disconnect",()=>{
   const c=socket.data.room, r=rooms.get(c), id=socket.data.playerId;
-  if(r && id){ r.players.delete(id); if(!r.players.size){clearTimeout(r.timer);rooms.delete(c);} else {if(r.hostId===id) r.hostId=r.players.keys().next().value; emitRoom(r);} }
+  if(r && id){ r.players.delete(id); if(r.countdownTimer){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");} if(!r.players.size){clearTimeout(r.timer);rooms.delete(c);} else {if(r.hostId===id) r.hostId=r.players.keys().next().value; const allReady=[...r.players.values()].every(x=>x.ready); if(allReady&&r.status!=="playing"&&r.status!=="answer"){r.countdown=3;io.to(r.code).emit("room:countdown",{seconds:3});r.countdownTimer=setInterval(()=>{if(![...r.players.values()].every(x=>x.ready)){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");emitRoom(r);return;}r.countdown--;if(r.countdown>0)io.to(r.code).emit("room:countdown",{seconds:r.countdown});else{clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;nextRound(r);}emitRoom(r);},1000);} emitRoom(r);} }
   if(id) players.delete(id);
  });
 });
