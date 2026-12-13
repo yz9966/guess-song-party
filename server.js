@@ -42,7 +42,7 @@ const clipMs = 10000;
 const answerMs = 6000;
 function code(){ return Math.floor(100000 + Math.random()*900000).toString(); }
 function publicRoom(r){
- return { code:r.code, hostId:r.hostId, status:r.status, round:r.round, players:[...r.players.values()].map(p=>({id:p.id,nick:p.nick,score:p.score,ready:!!p.ready})),countdown:r.countdown||0 };
+ return { code:r.code, hostId:r.hostId, status:r.status, round:r.round, startedOnce:!!r.startedOnce, players:[...r.players.values()].map(p=>({id:p.id,nick:p.nick,score:p.score,ready:!!p.ready})),countdown:r.countdown||0 };
 }
 function emitRoom(r){ io.to(r.code).emit("room:update", publicRoom(r)); }
 function endRound(r){
