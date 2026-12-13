@@ -11,16 +11,32 @@ app.use(express.static(path.join(__dirname, "public")));
 app.get("/health", (_, res) => res.json({ ok: true, app: "猜歌派对" }));
 
 const rooms = new Map();
-const uploadedAudio = new Map();
 const globalSongs = [];
-app.get("/audio/:id", (req, res) => {
- const audio = uploadedAudio.get(req.params.id);
- if (!audio) return res.status(404).send("Audio not found");
- res.setHeader("Content-Type", "audio/mpeg");
- res.setHeader("Content-Length", audio.length);
- res.setHeader("Cache-Control", "public, max-age=3600");
- res.send(audio);
-});
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const AUDIO_BUCKET = "game-audio";
+function storageReady(){ return !!(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY); }
+async function supabase(pathname, options={}) {
+ if(!storageReady()) throw new Error("尚未配置歌曲云端存储，请先完成 Supabase 设置");
+ const response=await fetch(SUPABASE_URL+pathname,{...options,headers:{apikey:SUPABASE_SERVICE_ROLE_KEY,Authorization:"Bearer "+SUPABASE_SERVICE_ROLE_KEY,...(options.headers||{})}});
+ if(!response.ok){const detail=await response.text();throw new Error("云端存储请求失败："+detail.slice(0,300));}
+ if(response.status===204) return null;
+ const type=response.headers.get("content-type")||"";
+ return type.includes("application/json")?response.json():response.text();
+}
+async function loadSongsFromCloud(){
+ if(!storageReady()){console.log("Song storage not configured yet");return;}
+ const rows=await supabase("/rest/v1/songs?select=id,title,artist,url,storage_path&order=created_at.asc");
+ globalSongs.splice(0,globalSongs.length,...rows.map(x=>({id:x.id,title:x.title,artist:x.artist||"",url:x.url,storagePath:x.storage_path||null})));
+ console.log("Loaded "+globalSongs.length+" songs from cloud storage");
+}
+async function saveSongToCloud(song){
+ await supabase("/rest/v1/songs",{method:"POST",headers:{"Content-Type":"application/json",Prefer:"return=minimal"},body:JSON.stringify({id:song.id,title:song.title,artist:song.artist||"",url:song.url,storage_path:song.storagePath||null})});
+}
+async function deleteSongFromCloud(song){
+ await supabase("/rest/v1/songs?id=eq."+encodeURIComponent(song.id),{method:"DELETE",headers:{Prefer:"return=minimal"}});
+ if(song.storagePath) await supabase("/storage/v1/object/"+AUDIO_BUCKET+"/"+song.storagePath,{method:"DELETE"});
+}
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const ADMIN_SIGNING_KEY = process.env.ADMIN_SESSION_SECRET || ADMIN_PASSWORD;
@@ -31,10 +47,10 @@ function needAdmin(req,res,next){if(!ADMIN_PASSWORD||!isAdmin(req))return res.st
 app.get("/admin",(_,res)=>res.sendFile(path.join(__dirname,"public","admin.html")));
 app.post("/api/admin/login",(req,res)=>{if(!ADMIN_PASSWORD)return res.status(503).json({ok:false,error:"请先在 Render 环境变量设置 ADMIN_PASSWORD"});if(!safeEqual(req.body?.password||"",ADMIN_PASSWORD))return res.status(401).json({ok:false,error:"密码不正确"});const p=Buffer.from(JSON.stringify({exp:Date.now()+43200000})).toString("base64url");res.setHeader("Set-Cookie","l9_admin="+p+"."+signAdmin(p)+"; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200");res.json({ok:true});});
 app.post("/api/admin/logout",needAdmin,(req,res)=>{res.setHeader("Set-Cookie","l9_admin=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0");res.json({ok:true});});
-app.get("/api/admin/songs",needAdmin,(_,res)=>res.json({ok:true,songs:globalSongs.map(({id,title,artist,url})=>({id,title,artist,url}))}));
-app.post("/api/admin/songs",needAdmin,(req,res)=>{const title=String(req.body?.title||"").trim().slice(0,100),artist=String(req.body?.artist||"").trim().slice(0,100),url=String(req.body?.url||"").trim();if(!title||!/^https?:\/\//i.test(url))return res.status(400).json({ok:false,error:"请填写歌名和有效音频直链"});globalSongs.push({id:crypto.randomUUID(),title,artist,url});res.json({ok:true,count:globalSongs.length});});
-app.post("/api/admin/upload",needAdmin,(req,res)=>{const title=String(req.body?.title||"").trim().slice(0,100),artist=String(req.body?.artist||"").trim().slice(0,100),name=String(req.body?.fileName||"song.mp3");if(!title||!name.toLowerCase().endsWith(".mp3")||typeof req.body?.data!=="string")return res.status(400).json({ok:false,error:"请填写歌名并选择 MP3"});const b=Buffer.from(req.body.data,"base64");if(!b.length||b.length>20*1024*1024)return res.status(400).json({ok:false,error:"文件为空或超过20MB"});if(!(b.subarray(0,3).toString()==="ID3"||(b[0]===255&&(b[1]&224)===224)))return res.status(400).json({ok:false,error:"文件格式不像有效 MP3"});const id=crypto.randomUUID();uploadedAudio.set(id,b);globalSongs.push({id:crypto.randomUUID(),title,artist,url:"/audio/"+id,audioId:id});res.json({ok:true,count:globalSongs.length});});
-app.delete("/api/admin/songs/:id",needAdmin,(req,res)=>{const i=globalSongs.findIndex(x=>x.id===req.params.id);if(i<0)return res.status(404).json({ok:false,error:"歌曲不存在"});const [x]=globalSongs.splice(i,1);if(x.audioId)uploadedAudio.delete(x.audioId);res.json({ok:true});});
+app.get("/api/admin/songs",needAdmin,async(_,res)=>{try{if(!storageReady())return res.status(503).json({ok:false,error:"请先完成歌曲云端存储设置"});res.json({ok:true,songs:globalSongs.map(({id,title,artist,url})=>({id,title,artist,url}))});}catch(e){res.status(500).json({ok:false,error:e.message});}});
+app.post("/api/admin/songs",needAdmin,async(req,res)=>{try{const title=String(req.body?.title||"").trim().slice(0,100),artist=String(req.body?.artist||"").trim().slice(0,100),url=String(req.body?.url||"").trim();if(!title||!/^https?:\/\//i.test(url))return res.status(400).json({ok:false,error:"请填写歌名和有效音频直链"});const song={id:crypto.randomUUID(),title,artist,url,storagePath:null};await saveSongToCloud(song);globalSongs.push(song);res.json({ok:true,count:globalSongs.length});}catch(e){res.status(500).json({ok:false,error:e.message});}});
+app.post("/api/admin/upload",needAdmin,async(req,res)=>{try{const title=String(req.body?.title||"").trim().slice(0,100),artist=String(req.body?.artist||"").trim().slice(0,100),name=String(req.body?.fileName||"song.mp3");if(!title||!name.toLowerCase().endsWith(".mp3")||typeof req.body?.data!=="string")return res.status(400).json({ok:false,error:"请填写歌名并选择 MP3"});const b=Buffer.from(req.body.data,"base64");if(!b.length||b.length>20*1024*1024)return res.status(400).json({ok:false,error:"文件为空或超过20MB"});if(!(b.subarray(0,3).toString()==="ID3"||(b[0]===255&&(b[1]&224)===224)))return res.status(400).json({ok:false,error:"文件格式不像有效 MP3"});const id=crypto.randomUUID(),storagePath=id+".mp3";await supabase("/storage/v1/object/"+AUDIO_BUCKET+"/"+storagePath,{method:"POST",headers:{"Content-Type":"audio/mpeg","x-upsert":"true"},body:b});const url=SUPABASE_URL+"/storage/v1/object/public/"+AUDIO_BUCKET+"/"+storagePath;const song={id:crypto.randomUUID(),title,artist,url,storagePath};try{await saveSongToCloud(song);}catch(e){await supabase("/storage/v1/object/"+AUDIO_BUCKET+"/"+storagePath,{method:"DELETE"});throw e;}globalSongs.push(song);res.json({ok:true,count:globalSongs.length});}catch(e){res.status(500).json({ok:false,error:e.message});}});
+app.delete("/api/admin/songs/:id",needAdmin,async(req,res)=>{try{const i=globalSongs.findIndex(x=>x.id===req.params.id);if(i<0)return res.status(404).json({ok:false,error:"歌曲不存在"});const x=globalSongs[i];await deleteSongFromCloud(x);globalSongs.splice(i,1);res.json({ok:true});}catch(e){res.status(500).json({ok:false,error:e.message});}});
 
 const players = new Map();
 const MAX_PLAYERS = 10;
@@ -140,4 +156,4 @@ io.on("connection", socket=>{
  socket.on("disconnect",()=>{removePlayerFromRoom(socket);const id=socket.data.playerId;if(id)players.delete(id);});
 });
 const port=process.env.PORT||3000;
-server.listen(port,"0.0.0.0",()=>console.log("Guess Song Party listening on "+port));
+loadSongsFromCloud().catch(e=>console.error("Unable to load cloud songs:",e.message)).finally(()=>server.listen(port,"0.0.0.0",()=>console.log("Guess Song Party listening on "+port)));
