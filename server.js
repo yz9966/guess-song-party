@@ -49,7 +49,7 @@ function endRound(r){
  if(!r || r.status!=="answer") return;
  clearTimeout(r.timer);
  r.status="result";
- io.to(r.code).emit("round:result",{title:r.currentSong.title,artist:r.currentSong.artist,winner:r.winner ? r.players.get(r.winner)?.nick : null, answer:r.winner ? "答对了！" : "本题无人答对"});
+ io.to(r.code).emit("round:result",{title:r.currentSong.title,artist:r.currentSong.artist,winner:r.winner ? r.winnerNick : null, answer:r.winner ? "答对了！" : "本题无人答对"});
  emitRoom(r);
  clearTimeout(r.nextTimer);
  r.nextTimer=setTimeout(()=>{if(rooms.has(r.code)&&r.players.size>0&&r.status==="result") nextRound(r);},4000);
@@ -57,7 +57,7 @@ function endRound(r){
 function nextRound(r){
  if(r.status==="playing" || r.status==="answer") return;
  if(!r.songs.length){ io.to(r.code).emit("notice","房主还没有添加歌曲。请先添加歌曲音频链接。"); return; }
- clearTimeout(r.nextTimer); r.nextTimer=null; r.startedOnce=true; r.round++; r.currentSong=r.songs[Math.floor(Math.random()*r.songs.length)]; r.winner=null; r.status="playing";
+ clearTimeout(r.nextTimer); r.nextTimer=null; r.startedOnce=true; r.round++; r.currentSong=r.songs[Math.floor(Math.random()*r.songs.length)]; r.winner=null; r.winnerNick=null; r.status="playing";
  io.to(r.code).emit("round:start",{round:r.round,audioUrl:r.currentSong.url,clipSeconds:10});
  emitRoom(r);
  r.timer=setTimeout(()=>{
@@ -119,7 +119,7 @@ io.on("connection", socket=>{
   if(r.winner) return cb?.({ok:false,error:"本题已经有人答对"});
   const guess=String(data?.guess||"").trim().toLowerCase();
   const answer=r.currentSong.title.trim().toLowerCase();
-  if(guess && guess===answer){ r.winner=p.id; p.score+=10; cb?.({ok:true,correct:true}); endRound(r); }
+  if(guess && guess===answer){ r.winner=p.id; r.winnerNick=p.nick; p.score+=10; cb?.({ok:true,correct:true}); endRound(r); }
   else cb?.({ok:true,correct:false});
   emitRoom(r);
  });
