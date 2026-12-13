@@ -48,15 +48,16 @@ function emitRoom(r){ io.to(r.code).emit("room:update", publicRoom(r)); }
 function endRound(r){
  if(!r || r.status!=="answer") return;
  clearTimeout(r.timer);
- for(const p of r.players.values()) p.ready=false;
  r.status="result";
  io.to(r.code).emit("round:result",{title:r.currentSong.title,artist:r.currentSong.artist,winner:r.winner ? r.players.get(r.winner)?.nick : null, answer:r.winner ? "答对了！" : "本题无人答对"});
  emitRoom(r);
+ clearTimeout(r.nextTimer);
+ r.nextTimer=setTimeout(()=>{if(rooms.has(r.code)&&r.players.size>0&&r.status==="result") nextRound(r);},4000);
 }
 function nextRound(r){
  if(r.status==="playing" || r.status==="answer") return;
  if(!r.songs.length){ io.to(r.code).emit("notice","房主还没有添加歌曲。请先添加歌曲音频链接。"); return; }
- r.round++; r.currentSong=r.songs[Math.floor(Math.random()*r.songs.length)]; r.winner=null; r.status="playing";
+ clearTimeout(r.nextTimer); r.nextTimer=null; r.startedOnce=true; r.round++; r.currentSong=r.songs[Math.floor(Math.random()*r.songs.length)]; r.winner=null; r.status="playing";
  io.to(r.code).emit("round:start",{round:r.round,audioUrl:r.currentSong.url,clipSeconds:10});
  emitRoom(r);
  r.timer=setTimeout(()=>{
@@ -78,7 +79,7 @@ io.on("connection", socket=>{
  socket.on("room:create",(data,cb)=>{
   const p=players.get(socket.data.playerId); if(!p) return cb?.({ok:false,error:"请先输入昵称"});
   let c=code(); while(rooms.has(c)) c=code();
-  const r={code:c,hostId:p.id,players:new Map(),songs:globalSongs,status:"waiting",round:0,currentSong:null,winner:null,timer:null,countdownTimer:null,countdown:0};
+  const r={code:c,hostId:p.id,players:new Map(),songs:globalSongs,status:"waiting",round:0,currentSong:null,winner:null,timer:null,countdownTimer:null,countdown:0,startedOnce:false,nextTimer:null};
   r.players.set(p.id,p); rooms.set(c,r); socket.join(c); socket.data.room=c;
   cb?.({ok:true,room:publicRoom(r)}); emitRoom(r);
  });
@@ -93,7 +94,7 @@ io.on("connection", socket=>{
  socket.on("player:ready",(data,cb)=>{
   const r=rooms.get(socket.data.room),p=r?.players.get(socket.data.playerId);
   if(!r||!p) return cb?.({ok:false,error:"请先加入房间"});
-  if(r.status==="playing"||r.status==="answer") return cb?.({ok:false,error:"本题进行中，暂时不能更改准备状态"});
+  if(r.startedOnce||r.status==="playing"||r.status==="answer"||r.status==="result") return cb?.({ok:false,error:"游戏已经开始，无需再次准备"});
   p.ready=!!data?.ready;
   const allReady=r.players.size>0&&[...r.players.values()].every(x=>x.ready);
   if(!allReady&&r.countdownTimer){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");}
@@ -122,11 +123,21 @@ io.on("connection", socket=>{
   else cb?.({ok:true,correct:false});
   emitRoom(r);
  });
- socket.on("disconnect",()=>{
+ function removePlayerFromRoom(socket){
   const c=socket.data.room, r=rooms.get(c), id=socket.data.playerId;
-  if(r && id){ r.players.delete(id); if(r.countdownTimer){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");} if(!r.players.size){clearTimeout(r.timer);rooms.delete(c);} else {if(r.hostId===id) r.hostId=r.players.keys().next().value; const allReady=[...r.players.values()].every(x=>x.ready); if(allReady&&r.status!=="playing"&&r.status!=="answer"){r.countdown=3;io.to(r.code).emit("room:countdown",{seconds:3});r.countdownTimer=setInterval(()=>{if(![...r.players.values()].every(x=>x.ready)){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");emitRoom(r);return;}r.countdown--;if(r.countdown>0)io.to(r.code).emit("room:countdown",{seconds:r.countdown});else{clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;nextRound(r);}emitRoom(r);},1000);} emitRoom(r);} }
-  if(id) players.delete(id);
- });
+  if(!r||!id||!r.players.has(id)) return;
+  r.players.delete(id); socket.leave(c); socket.data.room=null;
+  if(!r.players.size){clearTimeout(r.timer);clearTimeout(r.nextTimer);if(r.countdownTimer)clearInterval(r.countdownTimer);rooms.delete(c);return;}
+  if(r.hostId===id) r.hostId=r.players.keys().next().value;
+  if(r.countdownTimer){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");}
+  if(!r.startedOnce && r.status==="waiting" && [...r.players.values()].every(x=>x.ready)){
+   r.countdown=3;io.to(r.code).emit("room:countdown",{seconds:3});
+   r.countdownTimer=setInterval(()=>{if(![...r.players.values()].length||![...r.players.values()].every(x=>x.ready)){clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;io.to(r.code).emit("room:countdown-cancel");emitRoom(r);return;}r.countdown--;if(r.countdown>0)io.to(r.code).emit("room:countdown",{seconds:r.countdown});else{clearInterval(r.countdownTimer);r.countdownTimer=null;r.countdown=0;nextRound(r);}emitRoom(r);},1000);
+  }
+  emitRoom(r);
+ }
+ socket.on("player:leave",cb=>{removePlayerFromRoom(socket);cb?.({ok:true});});
+ socket.on("disconnect",()=>{removePlayerFromRoom(socket);const id=socket.data.playerId;if(id)players.delete(id);});
 });
 const port=process.env.PORT||3000;
 server.listen(port,"0.0.0.0",()=>console.log("Guess Song Party listening on "+port));
